@@ -1,0 +1,19 @@
+# ---- build artifacts ----
+/gemma
+/dit
+/vae
+*.o
+
+# ---- model weights (downloaded / converted locally, too large to commit) ----
+/models/
+
+# ---- local-only archive: benchmarks, references, other docs, the old LLM engine ----
+/doc/
+
+# ---- agent / editor cruft ----
+.yo/
+.DS_Store
+
+# ---- python bytecode cache (tools/ scripts) ----
+__pycache__/
+*.pyc
