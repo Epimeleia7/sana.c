@@ -106,6 +106,9 @@ def main():
                 f.write(to_q8_0(t.reshape(-1)))
             else:
                 f.write(to_q4_0(t.reshape(-1)))
+            n = f.tell() & 3
+            if n:
+                f.write(b"\0" * (4 - n))   # keep every tensor 4-byte aligned
 
     print(f"{args.out}: {len(entries)} tensors, {total_bytes/1e9:.2f} GB ({args.dtype})")
 

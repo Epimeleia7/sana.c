@@ -146,6 +146,12 @@ int vae_load(vae_model *m, const char *path)
             total += (size_t)d[0] * d[1] * d[2] * d[3];
             continue;
         }
+
+        if (strncmp(line, "latent_channels", 15) == 0) {
+            int lc = atoi(line + 15);
+            if (lc > 0) m->latent_ch = lc;
+            continue;
+        }
     }
 
     long data_off = ftell(f);
@@ -1196,7 +1202,10 @@ void vae_decode(vae_model *m, const float *z, int z_c, int z_h, int z_w,
     static const int CH[6] = {128, 256, 512, 512, 1024, 1024};
     static const int TYPES[6] = {0, 0, 0, 1, 1, 1};
 
-    if (z_c != 32) { fprintf(stderr, "latent_channels must be 32, got %d\n", z_c); exit(1); }
+    if (z_c != m->latent_ch) {
+        fprintf(stderr, "latent channels: header says %d, got %d\n", m->latent_ch, z_c);
+        exit(1);
+    }
 
     g_dump = dump; g_ctx = ctx;
     int H = z_h, W = z_w;

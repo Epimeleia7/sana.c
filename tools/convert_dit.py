@@ -9,8 +9,13 @@ from safetensors.torch import load_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-SRC = os.path.join(ROOT, "models", "sana-sprint-0.6b", "transformer",
-                   "diffusion_pytorch_model.safetensors")
+SRC_DIR = os.path.join(ROOT, "models", "sana-sprint-0.6b", "transformer")
+SRC = os.path.join(SRC_DIR, "diffusion_pytorch_model.safetensors")
+
+# Not exposed by the diffusers config; the reference implementation uses 1e-5
+# for the qk RMSNorm.
+RMS_EPS = 1e-5
+
 
 def to_q8_0(a):
     a = np.asarray(a, np.float32).reshape(-1, 32)
@@ -22,6 +27,7 @@ def to_q8_0(a):
     out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
     out[:, 2:] = q.view(np.uint8)
     return out.tobytes()
+
 
 def to_q4_0(a):
     a = np.asarray(a, np.float32).reshape(-1, 32)
@@ -35,15 +41,48 @@ def to_q4_0(a):
     out[:, 2:] = packed
     return out.tobytes()
 
+
+def pad4(f):
+    """Keep every tensor 4-byte aligned (the C side casts the f32 region directly)."""
+    n = f.tell() & 3
+    if n:
+        f.write(b"\0" * (4 - n))
+
+
+def model_config(path):
+    """Read the hyperparameters the C engine needs from the diffusers config."""
+    cfg = json.load(open(path))
+    dim = cfg["cross_attention_dim"]
+    if cfg["in_channels"] != cfg["out_channels"]:
+        raise SystemExit("in_channels != out_channels, not supported")
+    return [
+        ("n_layer", cfg["num_layers"]),
+        ("dim", dim),
+        ("heads", cfg["num_attention_heads"]),
+        ("head_dim", cfg["attention_head_dim"]),
+        ("ca_heads", cfg["num_cross_attention_heads"]),
+        ("ca_head_dim", cfg["cross_attention_head_dim"]),
+        ("caption_dim", cfg["caption_channels"]),
+        ("ffn", int(round(dim * cfg["mlp_ratio"]))),
+        ("latent_ch", cfg["in_channels"]),
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dtype", default="f32", choices=["f32", "q8_0", "q4_0"])
+    ap.add_argument("--dtype", default="q8_0", choices=["f32", "q8_0", "q4_0"])
+    ap.add_argument("--src", default=SRC_DIR,
+                    help="diffusers transformer directory (default: models/sana-sprint-0.6b/transformer)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     if args.out is None:
         args.out = os.path.join(ROOT, "models", f"dit_{args.dtype}.dit")
 
-    sd = load_file(SRC)
+    cfg_path = os.path.join(args.src, "config.json")
+    tensors_path = os.path.join(args.src, "diffusion_pytorch_model.safetensors")
+    hparams = model_config(cfg_path)
+
+    sd = load_file(tensors_path)
     entries = []
     for name in sorted(sd):
         t = sd[name].float().numpy()
@@ -61,11 +100,9 @@ def main():
     total = 0
     with open(args.out, "wb") as f:
         f.write(b"DIT1\n")
-        for k, v in [("n_layer", 28), ("dim", 1152), ("heads", 36), ("head_dim", 32),
-                     ("ca_heads", 16), ("ca_head_dim", 72), ("caption_dim", 2304),
-                     ("ffn", 2880), ("latent_ch", 32)]:
-            f.write(f"{k} {v}\n".encode())
-        f.write(b"eps 1.0e-06\nrms_eps 1.0e-05\n")
+        for key, val in hparams:
+            f.write(f"{key} {val}\n".encode())
+        f.write(f"eps 1.0e-06\nrms_eps {RMS_EPS:.1e}\n")
         for name, rows, cols, flat, keep in entries:
             dt = "f32" if keep else args.dtype
             assert keep or flat.size % 32 == 0, f"{name} {flat.size} not a multiple of 32"
@@ -80,8 +117,10 @@ def main():
                 f.write(to_q8_0(flat))
             else:
                 f.write(to_q4_0(flat))
+            pad4(f)
 
     print(f"{args.out}: {len(entries)} tensors, {total/1e9:.3f} GB ({args.dtype})")
+
 
 if __name__ == "__main__":
     main()

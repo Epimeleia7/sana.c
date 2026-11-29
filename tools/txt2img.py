@@ -99,15 +99,22 @@ def main():
                          "at ~2.7 GB RAM. Use e.g. --tile 512 only on very tight RAM)")
     ap.add_argument("--stride", type=int, default=0,
                     help="tile stride in px (default: tile - 64)")
-    ap.add_argument("--gemma", default="/mnt/ssd/gemma_q8.gemma")
-    ap.add_argument("--dit", default="/mnt/ssd/dit_q8.dit")
+    ap.add_argument("--gemma", default=os.path.join(ROOT, "models", "gemma2_q8_0.gemma"))
+    ap.add_argument("--dit", default=os.path.join(ROOT, "models", "dit_q8_0.dit"))
     ap.add_argument("--vae", default=os.path.join(ROOT, "models", "vae_decoder.vae"))
-    ap.add_argument("--tokenizer", default=os.path.join(ROOT, "models", "tokenizer.json"))
+    ap.add_argument("--tokenizer",
+                    default=os.path.join(ROOT, "models", "sana-sprint-0.6b", "tokenizer", "tokenizer.json"))
     ap.add_argument("--keep-tmp", action="store_true", help="keep intermediate files (debug)")
     args = ap.parse_args()
 
+    if args.steps < 1 or args.steps > 64:
+        sys.exit("--steps must be 1..64; Sana Sprint is distilled for 1 step")
     if args.size % 32:
         sys.exit("--size must be a multiple of 32")
+    for flag, path in (("--gemma", args.gemma), ("--dit", args.dit),
+                       ("--vae", args.vae), ("--tokenizer", args.tokenizer)):
+        if not os.path.isfile(path):
+            sys.exit(f"{flag}: no such file: {path}")
     z = args.size // 32
 
     for exe in ("gemma", "dit", "vae"):
