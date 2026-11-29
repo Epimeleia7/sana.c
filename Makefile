@@ -1,6 +1,6 @@
 CC   ?= cc
-ARCH ?= -march=armv8.2-a+dotprod -mtune=cortex-a76
-CFLAGS  = -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -Wno-unused-parameter $(ARCH)
+ARCH ?= -march=armv8.2-a -mtune=cortex-a76
+CFLAGS  = -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra $(ARCH)
 
 VAE_SRC   = src/vae.c src/vae_main.c
 VAE_BIN   = vae
