@@ -29,6 +29,7 @@ typedef struct {
 
 int    gemma_load(gmodel *m, const char *path);
 void   gemma_free(gmodel *m);
+/* Returns NULL if the tensor is absent; the caller decides what to do. */
 const gtensor *gemma_find(const gmodel *m, const char *name);
 
 void   gemma_set_threads(int n);

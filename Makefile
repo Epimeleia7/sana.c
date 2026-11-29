@@ -15,10 +15,10 @@ all: $(BINS)
 $(VAE_BIN): $(VAE_SRC) src/vae.h
 	$(CC) $(CFLAGS) -o $@ $(VAE_SRC) -lm -lpthread
 
-$(GEMMA_BIN): $(GEMMA_SRC) src/gemma.h
+$(GEMMA_BIN): $(GEMMA_SRC) src/gemma.h src/quant.h
 	$(CC) $(CFLAGS) -o $@ $(GEMMA_SRC) -lm -lpthread
 
-$(DIT_BIN): $(DIT_SRC) src/dit.h
+$(DIT_BIN): $(DIT_SRC) src/dit.h src/quant.h
 	$(CC) $(CFLAGS) -o $@ $(DIT_SRC) -lm -lpthread
 
 clean:

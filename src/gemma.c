@@ -3,6 +3,7 @@
 #endif
 
 #include "gemma.h"
+#include "quant.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -33,72 +34,52 @@ void gemma_set_threads(int n) { g_threads = (n < 1 ? 1 : (n > MAX_THREADS ? MAX_
 void gemma_set_dump(void (*fn)(const char *, const float *, int, int, void *), void *ctx)
 { g_dump = fn; g_dump_ctx = ctx; }
 
-static inline float fp16_to_f32(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000) << 16;
-    uint32_t exp  = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FF;
-    uint32_t bits;
-    if (exp == 0) {
-        if (mant == 0) { bits = sign; }
-        else {
-            exp = 127 - 15 + 1;
-            while (!(mant & 0x400)) { mant <<= 1; exp--; }
-            mant &= 0x3FF;
-            bits = sign | (exp << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000 | (mant << 13);
-    } else {
-        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &bits, 4);
-    return f;
-}
-
 int gemma_load(gmodel *m, const char *path)
 {
     memset(m, 0, sizeof(*m));
+    m->fd = -1;
     int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s\n", path); return 0; }
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return 0; }
+    if (fstat(fd, &st) != 0) { fprintf(stderr, "fstat failed: %s\n", path); close(fd); return 0; }
     size_t size = (size_t)st.st_size;
     uint8_t *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) { fprintf(stderr, "mmap failed\n"); close(fd); return 0; }
-
-    char *p = (char *)map, *end = (char *)map + size;
-    if (size < 8 || memcmp(p, "GEMMA1\n", 7) != 0) { fprintf(stderr, "not a GEMMA1 file\n"); return 0; }
-    p += 7;
+    if (map == MAP_FAILED) { fprintf(stderr, "mmap failed: %s\n", path); close(fd); return 0; }
 
     gtensor *ts = NULL;
     int cap = 0, n = 0;
+    char *p = (char *)map, *end = (char *)map + size;
+    if (size < 8 || memcmp(p, "GEMMA1\n", 7) != 0) { fprintf(stderr, "not a GEMMA1 file: %s\n", path); goto fail; }
+    p += 7;
 
     while (p < end) {
         char *nl = memchr(p, '\n', (size_t)(end - p));
-        if (!nl) { fprintf(stderr, "no DATA in header\n"); return 0; }
+        if (!nl) { fprintf(stderr, "no DATA in header\n"); goto fail; }
         size_t len = (size_t)(nl - p);
         if (len >= 4 && memcmp(p, "DATA", 4) == 0) { p = nl + 1; break; }
 
         if (len > 7 && memcmp(p, "tensor ", 7) == 0) {
-            char name[96], dtype[16];
+            char name[96];
             int rows, cols;
             char dt[16] = {0};
             if (sscanf(p, "tensor %95s %d %d %15s", name, &rows, &cols, dt) != 4) {
-                fprintf(stderr, "failed to parse tensor line\n"); return 0;
+                fprintf(stderr, "failed to parse tensor line\n"); goto fail;
             }
-            (void)dtype;
             if (n == cap) {
                 cap = cap ? cap * 2 : 320;
                 gtensor *g = realloc(ts, (size_t)cap * sizeof(gtensor));
-                if (!g) return 0;
+                if (!g) { fprintf(stderr, "OOM header\n"); goto fail; }
                 ts = g;
             }
             gtensor *t = &ts[n++];
             snprintf(t->name, sizeof(t->name), "%s", name);
             t->rows = rows; t->cols = cols;
             t->dtype = !strcmp(dt, "f32") ? GT_F32 : !strcmp(dt, "q8_0") ? GT_Q8_0 : GT_Q4_0;
+            if (t->dtype != GT_F32 && !quant_geometry_ok(rows, cols)) {
+                fprintf(stderr, "tensor %s: %dx%d is not 32-block aligned, refused\n",
+                        name, rows, cols);
+                goto fail;
+            }
             size_t elems = (size_t)rows * cols;
             t->nbytes = t->dtype == GT_F32 ? elems * 4
                       : t->dtype == GT_Q8_0 ? (elems / 32) * 34
@@ -124,13 +105,24 @@ int gemma_load(gmodel *m, const char *path)
     }
 
     size_t data_start = (size_t)(p - (char *)map);
-    size_t off = data_start;
-    for (int i = 0; i < n; i++) { ts[i].off = off; off += ts[i].nbytes; }
-    if (off > size) { fprintf(stderr, "data region too short: need %zu, file %zu\n", off, size); return 0; }
+    size_t off = data_start, data_end = off;
+    for (int i = 0; i < n; i++) {
+        ts[i].off = off;
+        data_end = off + ts[i].nbytes;
+        /* every tensor starts on a 4-byte boundary so f32 data can be cast */
+        off = (data_end + 3) & ~(size_t)3;
+    }
+    if (data_end > size) { fprintf(stderr, "data region too short: need %zu, file %zu\n", data_end, size); goto fail; }
 
     m->map = map; m->map_size = size; m->fd = fd;
     m->tensors = ts; m->n_tensor = n;
     return 1;
+
+fail:
+    free(ts);
+    munmap(map, size);
+    close(fd);
+    return 0;
 }
 
 void gemma_free(gmodel *m)
@@ -146,15 +138,21 @@ const gtensor *gemma_find(const gmodel *m, const char *name)
 {
     for (int i = 0; i < m->n_tensor; i++)
         if (!strcmp(m->tensors[i].name, name)) return &m->tensors[i];
-    fprintf(stderr, "tensor not found: %s\n", name);
-    exit(1);
+    return NULL;
+}
+
+/* Same lookup, but a missing tensor is fatal. Used by the engine itself. */
+static const gtensor *gemma_req(const gmodel *m, const char *name)
+{
+    const gtensor *t = gemma_find(m, name);
+    if (!t) { fprintf(stderr, "tensor not found: %s\n", name); exit(1); }
+    return t;
 }
 
 static inline const uint8_t *tdata(const gmodel *m, const gtensor *t)
 { return m->map + t->off; }
 
 #define OB 4
-#define TV 4
 
 typedef struct {
     const gmodel  *m;
@@ -250,20 +248,7 @@ static void load_row(const gmodel *m, const gtensor *wt, int r, int K, float *ds
         memcpy(dst, (const float *)tdata(m, wt) + (size_t)r * K, (size_t)K * sizeof(float));
         return;
     }
-    const uint8_t *w = tdata(m, wt);
-    const int nbk = K / 32;
-    const int q8 = (wt->dtype == GT_Q8_0);
-    const int bsz = q8 ? 34 : 18;
-    for (int kb = 0; kb < nbk; kb++) {
-        const uint8_t *b = w + ((size_t)r * nbk + kb) * bsz;
-        float d = fp16_to_f32((uint16_t)(b[0] | (b[1] << 8)));
-        for (int j = 0; j < 32; j++) {
-            float qv;
-            if (q8) qv = (float)(int8_t)b[2 + j];
-            else { int by = b[2 + (j & 15)]; qv = (float)(((j < 16) ? (by & 0x0F) : (by >> 4)) - 8); }
-            dst[kb * 32 + j] = d * qv;
-        }
-    }
+    dequant_row(tdata(m, wt), r, K, wt->dtype == GT_Q8_0, dst);
 }
 
 static void matmul_range(mm_ctx *c)
@@ -395,39 +380,22 @@ void gemma_encode(const gmodel *m, const int *ids, const int *mask, int seq, flo
         fprintf(stderr, "failed to allocate activations\n"); exit(1);
     }
 
-    const gtensor *emb = gemma_find(m, "embed_tokens.weight");
+    const gtensor *emb = gemma_req(m, "embed_tokens.weight");
     const uint8_t *embw = tdata(m, emb);
     const float embed_scale = sqrtf((float)H);
-    const int nb_row = H / 32;
+    float *embrow = malloc((size_t)H * sizeof(float));
+    if (!embrow) { fprintf(stderr, "failed to allocate embed row\n"); exit(1); }
     for (int t = 0; t < seq; t++) {
         const int row = ids[t];
         if (emb->dtype == GT_F32) {
             const float *r = (const float *)embw + (size_t)row * H;
             for (int d = 0; d < H; d++) buf[(size_t)d * seq + t] = r[d] * embed_scale;
-        } else if (emb->dtype == GT_Q8_0) {
-            const uint8_t *r = embw + (size_t)row * nb_row * 34;
-            for (int b = 0; b < nb_row; b++) {
-                const uint8_t *blk = r + (size_t)b * 34;
-                float dd = fp16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
-                for (int j = 0; j < 32; j++) {
-                    int d = b * 32 + j;
-                    buf[(size_t)d * seq + t] = dd * (float)(int8_t)blk[2 + j] * embed_scale;
-                }
-            }
         } else {
-            const uint8_t *r = embw + (size_t)row * nb_row * 18;
-            for (int b = 0; b < nb_row; b++) {
-                const uint8_t *blk = r + (size_t)b * 18;
-                float dd = fp16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
-                for (int j = 0; j < 32; j++) {
-                    int byte = blk[2 + (j & 15)];
-                    int q = (j < 16) ? (byte & 0x0F) : (byte >> 4);
-                    int d = b * 32 + j;
-                    buf[(size_t)d * seq + t] = dd * (float)(q - 8) * embed_scale;
-                }
-            }
+            dequant_row(embw, row, H, emb->dtype == GT_Q8_0, embrow);
+            for (int d = 0; d < H; d++) buf[(size_t)d * seq + t] = embrow[d] * embed_scale;
         }
     }
+    free(embrow);
 
     if (g_dump) g_dump("embed", buf, H, seq, g_dump_ctx);
 
@@ -448,18 +416,18 @@ void gemma_encode(const gmodel *m, const int *ids, const int *mask, int seq, flo
 
         memcpy(nrm, buf, (size_t)H * seq * sizeof(float));
         snprintf(name, sizeof(name), "layers.%d.input_layernorm.weight", li);
-        rms_norm_cols(nrm, (const float *)tdata(m, gemma_find(m, name)), H, seq, m->rms_eps);
+        rms_norm_cols(nrm, (const float *)tdata(m, gemma_req(m, name)), H, seq, m->rms_eps);
         if (g_dump) {
             char nm[32]; snprintf(nm, sizeof(nm), "in_%d", li);
             g_dump(nm, buf, H, seq, g_dump_ctx);
         }
 
         snprintf(name, sizeof(name), "layers.%d.self_attn.q_proj.weight", li);
-        matmul(m, gemma_find(m, name), nrm, qkv, qdim, H, seq);
+        matmul(m, gemma_req(m, name), nrm, qkv, qdim, H, seq);
         snprintf(name, sizeof(name), "layers.%d.self_attn.k_proj.weight", li);
-        matmul(m, gemma_find(m, name), nrm, qkv + (size_t)qdim * seq, kdim, H, seq);
+        matmul(m, gemma_req(m, name), nrm, qkv + (size_t)qdim * seq, kdim, H, seq);
         snprintf(name, sizeof(name), "layers.%d.self_attn.v_proj.weight", li);
-        matmul(m, gemma_find(m, name), nrm, qkv + (size_t)(qdim + kdim) * seq, kdim, H, seq);
+        matmul(m, gemma_req(m, name), nrm, qkv + (size_t)(qdim + kdim) * seq, kdim, H, seq);
 
         for (int h = 0; h < NH; h++) {
             float *qh = qkv + (size_t)h * HD * seq;
@@ -542,22 +510,22 @@ void gemma_encode(const gmodel *m, const int *ids, const int *mask, int seq, flo
         if (g_dump && li == 0) g_dump("d0_attn_ctx", att, qdim, seq, g_dump_ctx);
 
         snprintf(name, sizeof(name), "layers.%d.self_attn.o_proj.weight", li);
-        matmul(m, gemma_find(m, name), att, tmp, H, qdim, seq);
+        matmul(m, gemma_req(m, name), att, tmp, H, qdim, seq);
         if (g_dump && li == 0) g_dump("d0_o_proj", tmp, H, seq, g_dump_ctx);
         snprintf(name, sizeof(name), "layers.%d.post_attention_layernorm.weight", li);
-        rms_norm_cols(tmp, (const float *)tdata(m, gemma_find(m, name)), H, seq, m->rms_eps);
+        rms_norm_cols(tmp, (const float *)tdata(m, gemma_req(m, name)), H, seq, m->rms_eps);
         if (g_dump && li == 0) g_dump("d0_post_attn_norm", tmp, H, seq, g_dump_ctx);
         add_inplace(buf, tmp, (size_t)H * seq);
         if (g_dump && li == 0) g_dump("d0_h_after_attn", buf, H, seq, g_dump_ctx);
 
         memcpy(nrm, buf, (size_t)H * seq * sizeof(float));
         snprintf(name, sizeof(name), "layers.%d.pre_feedforward_layernorm.weight", li);
-        rms_norm_cols(nrm, (const float *)tdata(m, gemma_find(m, name)), H, seq, m->rms_eps);
+        rms_norm_cols(nrm, (const float *)tdata(m, gemma_req(m, name)), H, seq, m->rms_eps);
 
         snprintf(name, sizeof(name), "layers.%d.mlp.gate_proj.weight", li);
-        matmul(m, gemma_find(m, name), nrm, gate, F, H, seq);
+        matmul(m, gemma_req(m, name), nrm, gate, F, H, seq);
         snprintf(name, sizeof(name), "layers.%d.mlp.up_proj.weight", li);
-        matmul(m, gemma_find(m, name), nrm, tmp, F, H, seq);
+        matmul(m, gemma_req(m, name), nrm, tmp, F, H, seq);
         if (g_dump && li == 0) {
             float *dbg = malloc((size_t)F * seq * sizeof(float));
             memcpy(dbg, gate, (size_t)F * seq * sizeof(float));
@@ -578,10 +546,10 @@ void gemma_encode(const gmodel *m, const int *ids, const int *mask, int seq, flo
 
         if (g_dump && li == 0) g_dump("d0_act", gate, F, seq, g_dump_ctx);
         snprintf(name, sizeof(name), "layers.%d.mlp.down_proj.weight", li);
-        matmul(m, gemma_find(m, name), gate, tmp, H, F, seq);
+        matmul(m, gemma_req(m, name), gate, tmp, H, F, seq);
         if (g_dump && li == 0) g_dump("d0_mlp_out", tmp, H, seq, g_dump_ctx);
         snprintf(name, sizeof(name), "layers.%d.post_feedforward_layernorm.weight", li);
-        rms_norm_cols(tmp, (const float *)tdata(m, gemma_find(m, name)), H, seq, m->rms_eps);
+        rms_norm_cols(tmp, (const float *)tdata(m, gemma_req(m, name)), H, seq, m->rms_eps);
         add_inplace(buf, tmp, (size_t)H * seq);
 
         if (g_dump) {
@@ -591,7 +559,7 @@ void gemma_encode(const gmodel *m, const int *ids, const int *mask, int seq, flo
     }
 
     memcpy(out, buf, (size_t)H * seq * sizeof(float));
-    rms_norm_cols(out, (const float *)tdata(m, gemma_find(m, "norm.weight")), H, seq, m->rms_eps);
+    rms_norm_cols(out, (const float *)tdata(m, gemma_req(m, "norm.weight")), H, seq, m->rms_eps);
     if (g_dump) g_dump("final_norm", out, H, seq, g_dump_ctx);
 
     free(buf); free(nrm); free(qkv); free(att); free(tmp); free(gate);

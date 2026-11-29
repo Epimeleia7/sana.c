@@ -3,6 +3,7 @@
 #endif
 
 #include "dit.h"
+#include "quant.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -35,59 +36,50 @@ static void *xmalloc(size_t n)
     return p;
 }
 
-static inline float fp16_to_f32(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000) << 16;
-    uint32_t exp = (h >> 10) & 0x1F, mant = h & 0x3FF, bits;
-    if (exp == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            exp = 127 - 15 + 1;
-            while (!(mant & 0x400)) { mant <<= 1; exp--; }
-            mant &= 0x3FF;
-            bits = sign | (exp << 23) | (mant << 13);
-        }
-    } else if (exp == 31) bits = sign | 0x7F800000 | (mant << 13);
-    else bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
-    float f; memcpy(&f, &bits, 4); return f;
-}
-
 int dit_load(dmodel *m, const char *path)
 {
     memset(m, 0, sizeof(*m));
+    m->fd = -1;
     int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s\n", path); return 0; }
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return 0; }
+    if (fstat(fd, &st) != 0) { fprintf(stderr, "fstat failed: %s\n", path); close(fd); return 0; }
     size_t size = (size_t)st.st_size;
     uint8_t *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) { close(fd); return 0; }
-
-    char *p = (char *)map, *end = (char *)map + size;
-    if (size < 6 || memcmp(p, "DIT1\n", 5) != 0) { fprintf(stderr, "not a DIT1 file\n"); return 0; }
-    p += 5;
+    if (map == MAP_FAILED) { fprintf(stderr, "mmap failed: %s\n", path); close(fd); return 0; }
 
     dtensor *ts = NULL;
     int cap = 0, n = 0;
+    char *p = (char *)map, *end = (char *)map + size;
+    if (size < 6 || memcmp(p, "DIT1\n", 5) != 0) { fprintf(stderr, "not a DIT1 file: %s\n", path); goto fail; }
+    p += 5;
+
     while (p < end) {
         char *nl = memchr(p, '\n', (size_t)(end - p));
-        if (!nl) { fprintf(stderr, "no DATA in header\n"); return 0; }
+        if (!nl) { fprintf(stderr, "no DATA in header\n"); goto fail; }
         size_t len = (size_t)(nl - p);
         if (len >= 4 && memcmp(p, "DATA", 4) == 0) { p = nl + 1; break; }
         if (len > 7 && memcmp(p, "tensor ", 7) == 0) {
             char name[96], dt[16] = {0};
             int rows, cols;
-            if (sscanf(p, "tensor %95s %d %d %15s", name, &rows, &cols, dt) != 4) return 0;
+            if (sscanf(p, "tensor %95s %d %d %15s", name, &rows, &cols, dt) != 4) {
+                fprintf(stderr, "failed to parse tensor line\n"); goto fail;
+            }
             if (n == cap) {
                 cap = cap ? cap * 2 : 700;
                 dtensor *g = realloc(ts, (size_t)cap * sizeof(dtensor));
-                if (!g) return 0;
+                if (!g) { fprintf(stderr, "OOM header\n"); goto fail; }
                 ts = g;
             }
             dtensor *t = &ts[n++];
             snprintf(t->name, sizeof(t->name), "%s", name);
             t->rows = rows; t->cols = cols;
             t->dtype = !strcmp(dt, "f32") ? DT_F32 : !strcmp(dt, "q8_0") ? DT_Q8_0 : DT_Q4_0;
+            if (t->dtype != DT_F32 && !quant_geometry_ok(rows, cols)) {
+                fprintf(stderr, "tensor %s: %dx%d is not 32-block aligned, refused\n",
+                        name, rows, cols);
+                goto fail;
+            }
             size_t e = (size_t)rows * cols;
             t->nbytes = t->dtype == DT_F32 ? e * 4
                       : t->dtype == DT_Q8_0 ? (e / 32) * 34 : (e / 32) * 18;
@@ -111,13 +103,24 @@ int dit_load(dmodel *m, const char *path)
         p = nl + 1;
     }
 
-    size_t off = (size_t)(p - (char *)map);
-    for (int i = 0; i < n; i++) { ts[i].off = off; off += ts[i].nbytes; }
-    if (off > size) { fprintf(stderr, "data region too short\n"); return 0; }
+    size_t off = (size_t)(p - (char *)map), data_end = off;
+    for (int i = 0; i < n; i++) {
+        ts[i].off = off;
+        data_end = off + ts[i].nbytes;
+        /* every tensor starts on a 4-byte boundary so f32 data can be cast */
+        off = (data_end + 3) & ~(size_t)3;
+    }
+    if (data_end > size) { fprintf(stderr, "data region too short\n"); goto fail; }
 
     m->map = map; m->map_size = size; m->fd = fd;
     m->tensors = ts; m->n_tensor = n;
     return 1;
+
+fail:
+    free(ts);
+    munmap(map, size);
+    close(fd);
+    return 0;
 }
 
 void dit_free(dmodel *m)
@@ -240,20 +243,7 @@ static void load_row(const dmodel *m, const dtensor *wt, int r, int K, float *ds
         memcpy(dst, (const float *)td(m, wt) + (size_t)r * K, (size_t)K * sizeof(float));
         return;
     }
-    const uint8_t *w = td(m, wt);
-    const int nbk = K / 32;
-    const int q8 = (wt->dtype == DT_Q8_0);
-    const int bsz = q8 ? 34 : 18;
-    for (int kb = 0; kb < nbk; kb++) {
-        const uint8_t *b = w + ((size_t)r * nbk + kb) * bsz;
-        float d = fp16_to_f32((uint16_t)(b[0] | (b[1] << 8)));
-        for (int j = 0; j < 32; j++) {
-            float qv;
-            if (q8) qv = (float)(int8_t)b[2 + j];
-            else { int by = b[2 + (j & 15)]; qv = (float)(((j < 16) ? (by & 0x0F) : (by >> 4)) - 8); }
-            dst[kb * 32 + j] = d * qv;
-        }
-    }
+    dequant_row(td(m, wt), r, K, wt->dtype == DT_Q8_0, dst);
 }
 
 typedef struct {
