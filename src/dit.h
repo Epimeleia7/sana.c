@@ -28,6 +28,7 @@ typedef struct {
 
 int    dit_load(dmodel *m, const char *path);
 void   dit_free(dmodel *m);
+/* Returns NULL if the tensor is absent; the caller decides what to do. */
 const dtensor *dit_find(const dmodel *m, const char *name);
 
 void   dit_set_threads(int n);

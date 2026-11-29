@@ -136,8 +136,16 @@ const dtensor *dit_find(const dmodel *m, const char *name)
 {
     for (int i = 0; i < m->n_tensor; i++)
         if (!strcmp(m->tensors[i].name, name)) return &m->tensors[i];
-    fprintf(stderr, "tensor not found: %s\n", name);
-    exit(1);
+    return NULL;
+}
+
+/* Same lookup, but a missing tensor is fatal. Used by the engine itself:
+   every name it asks for is part of the fixed model layout. */
+static const dtensor *dit_req(const dmodel *m, const char *name)
+{
+    const dtensor *t = dit_find(m, name);
+    if (!t) { fprintf(stderr, "tensor not found: %s\n", name); exit(1); }
+    return t;
 }
 
 static const dtensor *dit_find_opt(const dmodel *m, const char *name)
@@ -150,7 +158,6 @@ static const dtensor *dit_find_opt(const dmodel *m, const char *name)
 static inline const uint8_t *td(const dmodel *m, const dtensor *t) { return m->map + t->off; }
 
 #define OB 4
-#define TV 4
 
 typedef struct {
     const dmodel  *m;
@@ -277,19 +284,16 @@ static void matmul_opart(mtask *tk)
 
 static void *matmul_tramp(void *arg) { matmul_opart((mtask *)arg); return NULL; }
 
-static void matmul(const dmodel *m, const char *name, const float *x, float *out,
-                   int out_dim, int in_dim, int seq)
+static void matmul_xt(const dmodel *m, const char *name, const float *xt, float *out,
+                      int out_dim, int in_dim, int seq)
 {
-    const dtensor *wt = dit_find(m, name);
-    float *xt = malloc((size_t)seq * in_dim * sizeof(float));
-    if (!xt) { fprintf(stderr, "OOM xt\n"); exit(1); }
-    transpose_xt(x, xt, in_dim, seq);
+    const dtensor *wt = dit_req(m, name);
 
     mtask base = { m, wt, xt, out, seq, in_dim, out_dim, 0, out_dim };
     int chunks = (out_dim + OB - 1) / OB;
     int nt = g_threads;
     if (nt > chunks) nt = chunks;
-    if (nt <= 1) { matmul_opart(&base); free(xt); return; }
+    if (nt <= 1) { matmul_opart(&base); return; }
 
     pthread_t th[MAX_THREADS];
     mtask tk[MAX_THREADS];
@@ -305,6 +309,16 @@ static void matmul(const dmodel *m, const char *name, const float *x, float *out
     }
     matmul_opart(&tk[0]);
     for (int i = 1; i <= started; i++) pthread_join(th[i], NULL);
+}
+
+/* Convenience wrapper for callers that have the activation in row-major
+   [seq][in_dim] form and no pre-transposed copy to reuse. */
+static void matmul(const dmodel *m, const char *name, const float *x, float *out,
+                   int out_dim, int in_dim, int seq)
+{
+    float *xt = xmalloc((size_t)seq * in_dim * sizeof(float));
+    transpose_xt(x, xt, in_dim, seq);
+    matmul_xt(m, name, xt, out, out_dim, in_dim, seq);
     free(xt);
 }
 
@@ -372,14 +386,9 @@ static void sinusoidal(float t, int dim, float *out)
     for (int i = 0; i < half; i++) {
         float freq = expf(-logf(10000.0f) * (float)i / (float)half);
         float a = t * freq;
-        out[i] = sinf(a);
-        out[half + i] = cosf(a);
+        out[i] = cosf(a);
+        out[half + i] = sinf(a);
     }
-
-    float tmp[512];
-    for (int i = 0; i < half; i++) tmp[i] = out[half + i];
-    for (int i = 0; i < half; i++) tmp[half + i] = out[i];
-    for (int i = 0; i < dim; i++) out[i] = tmp[i];
 }
 
 static void mlp_256_to_dim(const dmodel *m, const char *p1, const char *p2,
@@ -388,22 +397,21 @@ static void mlp_256_to_dim(const dmodel *m, const char *p1, const char *p2,
 
     char nm[160];
     snprintf(nm, sizeof(nm), "%s.weight", p1);
-    const dtensor *w1 = dit_find(m, nm);
+    const dtensor *w1 = dit_req(m, nm);
     snprintf(nm, sizeof(nm), "%s.bias", p1);
-    const dtensor *b1 = dit_find(m, nm);
-    (void)w1; (void)b1;
+    const dtensor *b1 = dit_req(m, nm);
 
+    const float *w1d = (const float *)td(m, w1), *b1d = (const float *)td(m, b1);
     int d = m->dim;
     for (int o = 0; o < d; o++) {
-        float acc = ((const float *)td(m, b1))[o];
-        const dtensor *tt = dit_find(m, nm); (void)tt;
-        for (int i = 0; i < 256; i++) acc += ((const float *)td(m, w1))[(size_t)o * 256 + i] * in[i];
+        float acc = b1d[o];
+        for (int i = 0; i < 256; i++) acc += w1d[(size_t)o * 256 + i] * in[i];
         tmp[o] = acc / (1.0f + expf(-acc));
     }
     snprintf(nm, sizeof(nm), "%s.weight", p2);
-    const dtensor *w2 = dit_find(m, nm);
+    const dtensor *w2 = dit_req(m, nm);
     snprintf(nm, sizeof(nm), "%s.bias", p2);
-    const dtensor *b2 = dit_find(m, nm);
+    const dtensor *b2 = dit_req(m, nm);
     for (int o = 0; o < d; o++) {
         float acc = ((const float *)td(m, b2))[o];
         const float *row = (const float *)td(m, w2) + (size_t)o * d;
@@ -431,14 +439,16 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
     float *ek = xmalloc((size_t)D * enc_seq * sizeof(float));
     float *ev = xmalloc((size_t)D * enc_seq * sizeof(float));
     float *probs = xmalloc((size_t)(enc_seq > seq ? enc_seq : seq) * sizeof(float));
-    float *sc = xmalloc((size_t)seq * sizeof(float));
+    /* Scratch for the time/guidance embedding MLPs: te, gemb, cond, tmpd, sil. */
+    float *emb_scratch = xmalloc((size_t)5 * D * sizeof(float));
+    /* Pre-transposed activation buffer, reused by every matmul below. Must fit
+       the widest activation (ffn width) at the longer of the two sequences. */
+    float *xtb = xmalloc(tmp_n * sizeof(float));
 
     {
-        const dtensor *w = dit_find(m, "patch_embed.proj.weight");
-        const dtensor *b = dit_find(m, "patch_embed.proj.bias");
+        const dtensor *b = dit_req(m, "patch_embed.proj.bias");
         matmul(m, "patch_embed.proj.weight", x, h, D, LC, seq);
         const float *bb = (const float *)td(m, b);
-        (void)w;
         for (int d = 0; d < D; d++)
             for (int t = 0; t < seq; t++) h[(size_t)d * seq + t] += bb[d];
     }
@@ -447,7 +457,9 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
     float *mod = xmalloc((size_t)6 * D * sizeof(float));
     float *embedded = xmalloc((size_t)D * sizeof(float));
     {
-        float se[256], ge[256], te[D], gemb[D], cond[D], tmpd[D];
+        float se[256], ge[256];
+        float *te = emb_scratch, *gemb = emb_scratch + D, *cond = emb_scratch + 2 * D;
+        float *tmpd = emb_scratch + 3 * D, *sil = emb_scratch + 4 * D;
         sinusoidal(scm_t, 256, se);
         sinusoidal(guidance, 256, ge);
         mlp_256_to_dim(m, "time_embed.timestep_embedder.linear_1",
@@ -457,9 +469,8 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
         for (int i = 0; i < D; i++) cond[i] = te[i] + gemb[i];
         for (int i = 0; i < D; i++) embedded[i] = cond[i];
 
-        const float *wl = (const float *)td(m, dit_find(m, "time_embed.linear.weight"));
-        const float *bl = (const float *)td(m, dit_find(m, "time_embed.linear.bias"));
-        float sil[D];
+        const float *wl = (const float *)td(m, dit_req(m, "time_embed.linear.weight"));
+        const float *bl = (const float *)td(m, dit_req(m, "time_embed.linear.bias"));
         for (int i = 0; i < D; i++) sil[i] = cond[i] / (1.0f + expf(-cond[i]));
         for (int o = 0; o < 6 * D; o++) {
             float acc = bl[o];
@@ -472,24 +483,33 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
 
     {
         matmul(m, "caption_projection.linear_1.weight", enc, enth, D, m->caption_dim, enc_seq);
-        const float *b1 = (const float *)td(m, dit_find(m, "caption_projection.linear_1.bias"));
+        const float *b1 = (const float *)td(m, dit_req(m, "caption_projection.linear_1.bias"));
         for (int d = 0; d < D; d++) for (int t = 0; t < enc_seq; t++) enth[(size_t)d * enc_seq + t] += b1[d];
         gelu_tanh(enth, (size_t)D * enc_seq);
         matmul(m, "caption_projection.linear_2.weight", enth, tmp, D, D, enc_seq);
-        const float *b2 = (const float *)td(m, dit_find(m, "caption_projection.linear_2.bias"));
+        const float *b2 = (const float *)td(m, dit_req(m, "caption_projection.linear_2.bias"));
         for (int d = 0; d < D; d++) for (int t = 0; t < enc_seq; t++) tmp[(size_t)d * enc_seq + t] += b2[d];
         {
             const dtensor *cb = dit_find_opt(m, "caption_norm.bias");
-            rmsnorm_cols(tmp, (const float *)td(m, dit_find(m, "caption_norm.weight")),
+            rmsnorm_cols(tmp, (const float *)td(m, dit_req(m, "caption_norm.weight")),
                          cb ? (const float *)td(m, cb) : NULL, D, enc_seq, m->rms_eps);
         }
         memcpy(enth, tmp, (size_t)D * enc_seq * sizeof(float));
     }
     if (g_dump) g_dump("caption", enth, D, enc_seq, g_dump_ctx);
 
+    /* attn2's k/v projections read the same caption tensor in every block,
+       so transpose it once instead of 2*n_layer times. */
+    float *entht = xmalloc((size_t)D * enc_seq * sizeof(float));
+    transpose_xt(enth, entht, D, enc_seq);
+
+    /* Per-head attention scratch, reused across all heads and blocks. */
+    float *scores = xmalloc((size_t)(HD + 1) * HD * sizeof(float));
+    float *oatt = xmalloc((size_t)(HD + 1) * seq * sizeof(float));
+
     char nm[160];
     for (int li = 0; li < m->n_layer; li++) {
-        const float *sst = (const float *)td(m, dit_find(m,
+        const float *sst = (const float *)td(m, dit_req(m,
             (snprintf(nm, sizeof(nm), "transformer_blocks.%d.scale_shift_table", li), nm)));
 
         const float *msh = mod, *msc = mod + D, *mga = mod + 2 * D;
@@ -509,23 +529,22 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
         modulate(n1, ssc, ssh, D, seq);
 
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.to_q.weight", li);
-        matmul(m, nm, n1, qkv, D, D, seq);
+        transpose_xt(n1, xtb, D, seq);
+        matmul_xt(m, nm, xtb, qkv, D, D, seq);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.to_k.weight", li);
-        matmul(m, nm, n1, qkv + (size_t)D * seq, D, D, seq);
+        matmul_xt(m, nm, xtb, qkv + (size_t)D * seq, D, D, seq);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.to_v.weight", li);
-        matmul(m, nm, n1, qkv + (size_t)2 * D * seq, D, D, seq);
+        matmul_xt(m, nm, xtb, qkv + (size_t)2 * D * seq, D, D, seq);
 
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.norm_q.weight", li);
-        rmsnorm_cols(qkv, (const float *)td(m, dit_find(m, nm)), NULL, D, seq, m->rms_eps);
+        rmsnorm_cols(qkv, (const float *)td(m, dit_req(m, nm)), NULL, D, seq, m->rms_eps);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.norm_k.weight", li);
-        rmsnorm_cols(qkv + (size_t)D * seq, (const float *)td(m, dit_find(m, nm)), NULL, D, seq, m->rms_eps);
+        rmsnorm_cols(qkv + (size_t)D * seq, (const float *)td(m, dit_req(m, nm)), NULL, D, seq, m->rms_eps);
 
         for (size_t i = 0; i < (size_t)2 * D * seq; i++) if (qkv[i] < 0.0f) qkv[i] = 0.0f;
 
         for (int gh = 0; gh < NH; gh++) {
             const int base = gh * HD;
-            float *scores = xmalloc((size_t)(HD + 1) * HD * sizeof(float));
-            float *o = xmalloc((size_t)(HD + 1) * seq * sizeof(float));
             for (int i = 0; i <= HD; i++) {
                 const float *vp = (i < HD) ? qkv + (size_t)(2 * D + base + i) * seq : NULL;
                 for (int j = 0; j < HD; j++) {
@@ -542,21 +561,21 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
                     const float *qrow = qkv + (size_t)(base) * seq;
                     for (int j = 0; j < HD; j++)
                         s += scores[(size_t)i * HD + j] * qrow[(size_t)j * seq + n];
-                    o[(size_t)i * seq + n] = s;
+                    oatt[(size_t)i * seq + n] = s;
                 }
             for (int n = 0; n < seq; n++) {
-                float den = o[(size_t)HD * seq + n] + 1e-15f;
+                float den = oatt[(size_t)HD * seq + n] + 1e-15f;
                 for (int i = 0; i < HD; i++)
-                    att[(size_t)(base + i) * seq + n] = o[(size_t)i * seq + n] / den;
+                    att[(size_t)(base + i) * seq + n] = oatt[(size_t)i * seq + n] / den;
             }
-            free(scores); free(o);
         }
 
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.to_out.0.weight", li);
-        matmul(m, nm, att, tmp, D, D, seq);
+        transpose_xt(att, xtb, D, seq);
+        matmul_xt(m, nm, xtb, tmp, D, D, seq);
         {
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn1.to_out.0.bias", li);
-            const float *b = (const float *)td(m, dit_find(m, nm));
+            const float *b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < D; d++) for (int t = 0; t < seq; t++) tmp[(size_t)d * seq + t] += b[d];
         }
         for (int d = 0; d < D; d++) {
@@ -565,27 +584,28 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
         }
 
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_q.weight", li);
-        matmul(m, nm, h, att, D, D, seq);
+        transpose_xt(h, xtb, D, seq);
+        matmul_xt(m, nm, xtb, att, D, D, seq);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_k.weight", li);
-        matmul(m, nm, enth, ek, D, D, enc_seq);
+        matmul_xt(m, nm, entht, ek, D, D, enc_seq);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_v.weight", li);
-        matmul(m, nm, enth, ev, D, D, enc_seq);
+        matmul_xt(m, nm, entht, ev, D, D, enc_seq);
         {
             const float *b;
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_q.bias", li);
-            b = (const float *)td(m, dit_find(m, nm));
+            b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < D; d++) for (int t = 0; t < seq; t++) att[(size_t)d * seq + t] += b[d];
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_k.bias", li);
-            b = (const float *)td(m, dit_find(m, nm));
+            b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < D; d++) for (int t = 0; t < enc_seq; t++) ek[(size_t)d * enc_seq + t] += b[d];
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_v.bias", li);
-            b = (const float *)td(m, dit_find(m, nm));
+            b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < D; d++) for (int t = 0; t < enc_seq; t++) ev[(size_t)d * enc_seq + t] += b[d];
         }
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.norm_q.weight", li);
-        rmsnorm_cols(att, (const float *)td(m, dit_find(m, nm)), NULL, D, seq, m->rms_eps);
+        rmsnorm_cols(att, (const float *)td(m, dit_req(m, nm)), NULL, D, seq, m->rms_eps);
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.norm_k.weight", li);
-        rmsnorm_cols(ek, (const float *)td(m, dit_find(m, nm)), NULL, D, enc_seq, m->rms_eps);
+        rmsnorm_cols(ek, (const float *)td(m, dit_req(m, nm)), NULL, D, enc_seq, m->rms_eps);
 
         {
             const float scale = 1.0f / sqrtf((float)CAHD);
@@ -618,10 +638,11 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
             }
         }
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_out.0.weight", li);
-        matmul(m, nm, att, tmp, D, D, seq);
+        transpose_xt(att, xtb, D, seq);
+        matmul_xt(m, nm, xtb, tmp, D, D, seq);
         {
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn2.to_out.0.bias", li);
-            const float *b = (const float *)td(m, dit_find(m, nm));
+            const float *b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < D; d++)
                 for (int t = 0; t < seq; t++) h[(size_t)d * seq + t] += tmp[(size_t)d * seq + t] + b[d];
         }
@@ -631,10 +652,11 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
         modulate(n1, ssc2, ssh2, D, seq);
 
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.ff.conv_inverted.weight", li);
-        matmul(m, nm, n1, tmp, 2 * FF, D, seq);
+        transpose_xt(n1, xtb, D, seq);
+        matmul_xt(m, nm, xtb, tmp, 2 * FF, D, seq);
         {
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.ff.conv_inverted.bias", li);
-            const float *b = (const float *)td(m, dit_find(m, nm));
+            const float *b = (const float *)td(m, dit_req(m, nm));
             for (int d = 0; d < 2 * FF; d++)
                 for (int t = 0; t < seq; t++) {
                     float v = tmp[(size_t)d * seq + t] + b[d];
@@ -651,9 +673,9 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
                     memcpy(pad + ((size_t)c * hp + (y + 1)) * wp + 1,
                            tmp + (size_t)c * seq + (size_t)y * W, (size_t)W * sizeof(float));
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.ff.conv_depth.weight", li);
-            const float *dw = (const float *)td(m, dit_find(m, nm));
+            const float *dw = (const float *)td(m, dit_req(m, nm));
             snprintf(nm, sizeof(nm), "transformer_blocks.%d.ff.conv_depth.bias", li);
-            const float *db = (const float *)td(m, dit_find(m, nm));
+            const float *db = (const float *)td(m, dit_req(m, nm));
             for (int c = 0; c < 2 * FF; c++) {
                 const float *k9 = dw + (size_t)c * 9;
                 const float *src = pad + (size_t)c * hp * wp;
@@ -677,7 +699,8 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
                 tmp[(size_t)c * seq + t] *= g / (1.0f + expf(-g));
             }
         snprintf(nm, sizeof(nm), "transformer_blocks.%d.ff.conv_point.weight", li);
-        matmul(m, nm, tmp, att, D, FF, seq);
+        transpose_xt(tmp, xtb, FF, seq);
+        matmul_xt(m, nm, xtb, att, D, FF, seq);
         for (int d = 0; d < D; d++) {
             float g = sga2[d];
             for (int t = 0; t < seq; t++) h[(size_t)d * seq + t] += g * att[(size_t)d * seq + t];
@@ -693,7 +716,7 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
 
     layernorm_cols(h, D, seq, m->eps);
     {
-        const float *sst = (const float *)td(m, dit_find(m, "scale_shift_table"));
+        const float *sst = (const float *)td(m, dit_req(m, "scale_shift_table"));
         float *shf = xmalloc((size_t)D * sizeof(float));
         float *scl = xmalloc((size_t)D * sizeof(float));
         for (int i = 0; i < D; i++) {
@@ -706,12 +729,13 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
     if (g_dump) g_dump("norm_out", h, D, seq, g_dump_ctx);
     matmul(m, "proj_out.weight", h, out, LC, D, seq);
     {
-        const float *b = (const float *)td(m, dit_find(m, "proj_out.bias"));
+        const float *b = (const float *)td(m, dit_req(m, "proj_out.bias"));
         for (int d = 0; d < LC; d++) for (int t = 0; t < seq; t++) out[(size_t)d * seq + t] += b[d];
     }
 
     free(h); free(n1); free(qkv); free(att); free(tmp); free(enth); free(ek); free(ev);
-    free(probs); free(sc); free(mod); free(embedded);
+    free(probs); free(mod); free(embedded);
+    free(emb_scratch); free(xtb); free(entht); free(scores); free(oatt);
 }
 
 /* scm_fixed < 0 means "follow the SCM schedule"; otherwise that shift value is
