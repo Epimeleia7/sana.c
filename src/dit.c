@@ -179,6 +179,7 @@ static void mm4x4(const float *ws, const float *xt, float *out, int K, int seq, 
 {
     const float *w0 = ws, *w1 = ws + K, *w2 = ws + 2 * K, *w3 = ws + 3 * K;
     int t0 = 0;
+#if defined(D_NEON)
     for (; t0 + 4 <= seq; t0 += 4) {
         const float *x0 = xt + (size_t)(t0 + 0) * K;
         const float *x1 = x0 + K, *x2 = x1 + K, *x3 = x2 + K;
@@ -223,6 +224,7 @@ static void mm4x4(const float *ws, const float *xt, float *out, int K, int seq, 
         p3[0] = vaddvq_f32(a30) + r3[0]; p3[1] = vaddvq_f32(a31) + r3[1];
         p3[2] = vaddvq_f32(a32) + r3[2]; p3[3] = vaddvq_f32(a33) + r3[3];
     }
+#endif
     for (; t0 < seq; t0++) {
         const float *xr = xt + (size_t)t0 * K;
         float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
