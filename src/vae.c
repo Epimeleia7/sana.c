@@ -181,13 +181,21 @@ void vae_free(vae_model *m)
     m->map = NULL;
 }
 
-float *vae_get(vae_model *m, const char *name)
+float *vae_find(vae_model *m, const char *name)
 {
     for (int i = 0; i < m->tensor_count; i++)
         if (strcmp(m->tensors[i].name, name) == 0)
             return m->data + m->tensors[i].offset;
-    fprintf(stderr, "tensor not found: %s\n", name);
-    exit(1);
+    return NULL;
+}
+
+/* Fatal lookup, used by the engine itself: every name it asks for is part of
+   the fixed model layout. */
+float *vae_get(vae_model *m, const char *name)
+{
+    float *p = vae_find(m, name);
+    if (!p) { fprintf(stderr, "tensor not found: %s\n", name); exit(1); }
+    return p;
 }
 
 static const float *wg(vae_model *m, const char *prefix, const char *suffix)
@@ -265,11 +273,11 @@ typedef struct {
     const float *pad, *wt, *b;
     float       *out;
     int          in_c, out_c, h, w, hp, wp, in_pg, groups;
-    int          oy0, oy1;
     int          ocb;
 } c3_ctx;
 
-static void conv3x3_rows(void *vctx, int dummy0, int dummy1)
+/* Row range [y0, y1) is the parallel_for slice. */
+static void conv3x3_rows(void *vctx, int y0, int y1)
 {
     c3_ctx *c = vctx;
     const int w = c->w, wp = c->wp, hp = c->hp, out_c = c->out_c, in_pg = c->in_pg;
@@ -278,7 +286,7 @@ static void conv3x3_rows(void *vctx, int dummy0, int dummy1)
 
     float *acc = xmalloc((size_t)ocb * w * sizeof(float));
 
-    for (int oy = c->oy0; oy < c->oy1; oy++) {
+    for (int oy = y0; oy < y1; oy++) {
         for (int ob = 0; ob < out_c; ob += ocb) {
             int nb = out_c - ob < ocb ? out_c - ob : ocb;
 
@@ -369,12 +377,12 @@ static void conv3x3_rows(void *vctx, int dummy0, int dummy1)
         { C3_LOAD(2); C3_T(ky, 2); }                                   \
     } while (0)
 
-static void conv3x3_rows16(void *vctx, int dummy0, int dummy1)
+static void conv3x3_rows16(void *vctx, int y0, int y1)
 {
     c3_ctx *c = vctx;
     const int w = c->w, wp = c->wp, out_c = c->out_c, in_pg = c->in_pg;
 
-    for (int oy = c->oy0; oy < c->oy1; oy++) {
+    for (int oy = y0; oy < y1; oy++) {
         const int nfull = w & ~15;
         for (int x0 = 0; x0 < nfull; x0 += 16) {
             for (int ob = 0; ob < out_c; ob += 4) {
@@ -526,7 +534,7 @@ static void gemm4x4_tm(const float *wt, const float *col, const float *bias,
     }
 }
 
-static void conv3x3_gemm_rows(void *vctx, int dummy0, int dummy1)
+static void conv3x3_gemm_rows(void *vctx, int y0, int y1)
 {
     c3_ctx *c = vctx;
     const int w = c->w, wp = c->wp, hp = c->hp, out_c = c->out_c, in_pg = c->in_pg;
@@ -540,7 +548,7 @@ static void conv3x3_gemm_rows(void *vctx, int dummy0, int dummy1)
 
     float *col = xmalloc((size_t)TB * K * sizeof(float));
 
-    for (int oy = c->oy0; oy < c->oy1; oy++) {
+    for (int oy = y0; oy < y1; oy++) {
         for (int t0 = 0; t0 < w; t0 += TB) {
             const int tb = w - t0 < TB ? w - t0 : TB;
 
@@ -579,13 +587,12 @@ static void conv3x3_pad1(float *out, const float *in, const float *wt, const flo
     }
     memset(pad + (size_t)in_c * hp * wp, 0, 8 * sizeof(float));
 
-    c3_ctx c = { pad, wt, b, out, in_c, out_c, h, w, hp, wp, in_pg, groups, 0, 0, 0 };
+    c3_ctx c = { pad, wt, b, out, in_c, out_c, h, w, hp, wp, in_pg, groups, 0 };
 
     int use16 = (groups == 1 && w >= 16 && getenv("VAEK16"));
 
     int use_gemm = (groups == 1 && in_pg <= 512 && out_c >= 4 && !getenv("VAEKOLD"));
-    range_fn kern = use16 ? (range_fn)conv3x3_rows16
-                          : (use_gemm ? (range_fn)conv3x3_gemm_rows : (range_fn)conv3x3_rows);
+    range_fn kern = use16 ? conv3x3_rows16 : (use_gemm ? conv3x3_gemm_rows : conv3x3_rows);
 
     int ocb = (int)(32768 / ((size_t)w * sizeof(float)));
     { const char *e = getenv("VAE_OCB"); if (e && atoi(e) > 0) ocb = atoi(e); }
@@ -593,30 +600,7 @@ static void conv3x3_pad1(float *out, const float *in, const float *wt, const flo
     if (ocb > 256) ocb = 256;
     if (ocb > out_c) ocb = out_c;
     c.ocb = ocb;
-    int nt = g_num_threads;
-    if (nt > h) nt = h;
-    if (nt < 1) nt = 1;
-    int chunk = (h + nt - 1) / nt;
-
-    pthread_t  th[MAX_THREADS];
-    c3_ctx     jobs[MAX_THREADS];
-    range_task tasks[MAX_THREADS];
-    int        used = 0;
-    for (int i = 0; i < nt; i++) {
-        int y0 = i * chunk, y1 = y0 + chunk;
-        if (y0 >= h) break;
-        if (y1 > h) y1 = h;
-        jobs[i] = c;
-        jobs[i].oy0 = y0; jobs[i].oy1 = y1;
-        used++;
-    }
-
-    for (int i = 1; i < used; i++) {
-        tasks[i] = (range_task){ kern, &jobs[i], 0, 1 };
-        pthread_create(&th[i], NULL, range_trampoline, &tasks[i]);
-    }
-    kern(&jobs[0], 0, 1);
-    for (int i = 1; i < used; i++) pthread_join(th[i], NULL);
+    parallel_for(h, kern, &c);
 
     free(pad);
 }
@@ -704,7 +688,7 @@ static void conv1x1(float *out, const float *in, const float *wt, const float *b
     int in_pg = in_c / groups, out_pg = out_c / groups, n = h * w;
 
     range_fn kern = (!getenv("VAEK1OLD") && n >= 16 && in_pg % 4 == 0)
-                        ? (range_fn)conv1x1_range_tm : (range_fn)conv1x1_range;
+                        ? conv1x1_range_tm : conv1x1_range;
     for (int grp = 0; grp < groups; grp++) {
         g1_ctx g = {
             wt + (size_t)grp * out_pg * in_pg,

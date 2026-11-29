@@ -14,12 +14,15 @@ typedef struct {
     vae_tensor *tensors;
     float      *data;
     size_t      data_count;
+    int         latent_ch;
     void       *map;
     size_t      map_size;
 } vae_model;
 
 int    vae_load (vae_model *m, const char *path);
 void   vae_free (vae_model *m);
+/* Returns NULL if the tensor is absent; vae_get exits on a missing tensor. */
+float *vae_find (vae_model *m, const char *name);
 float *vae_get  (vae_model *m, const char *name);
 
 void vae_set_threads (int n);
