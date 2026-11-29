@@ -89,7 +89,8 @@ def main():
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--out", default="out.png")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--steps", type=int, default=1, help="SCM sampling steps (Sana Sprint: 1-4)")
+    ap.add_argument("--steps", type=int, default=1,
+                    help="SCM sampling steps (Sana Sprint is distilled for 1; more steps break results)")
     ap.add_argument("--size", type=int, default=1024, help="output side length, multiple of 32")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--tile", type=int, default=0,

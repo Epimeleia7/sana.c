@@ -712,14 +712,17 @@ void dit_forward(const dmodel *m, const float *x, int H, int W,
     free(probs); free(sc); free(mod); free(embedded);
 }
 
+/* scm_fixed < 0 means "follow the SCM schedule"; otherwise that shift value is
+   used for every step. guidance is the already-scaled cfg value (raw * 0.1). */
 void dit_sample(const dmodel *m, float *latents, int H, int W,
-                const float *enc, const int *mask, int enc_seq, int steps)
+                const float *enc, const int *mask, int enc_seq, int steps,
+                float scm_fixed, float guidance)
 {
     const int LC = m->latent_ch, seq = H * W;
     const float SIG = 0.5f, MAXT = 1.57080f, INTER = 1.3f;
-    const float guidance = 4.5f * 0.1f;
 
-    float ts[8];
+    if (steps < 1) steps = 1;
+    float *ts = xmalloc((size_t)(steps + 1) * sizeof(float));
     int nts;
     if (steps == 2) { ts[0] = MAXT; ts[1] = INTER; ts[2] = 0.0f; nts = 3; }
     else { nts = steps + 1; for (int i = 0; i < nts; i++) ts[i] = MAXT + (0.0f - MAXT) * (float)i / (float)steps; }
@@ -732,7 +735,7 @@ void dit_sample(const dmodel *m, float *latents, int H, int W,
 
     for (int i = 0; i < nts - 1; i++) {
         float t = ts[i];
-        float scm = sinf(t) / (cosf(t) + sinf(t));
+        float scm = scm_fixed >= 0.0f ? scm_fixed : sinf(t) / (cosf(t) + sinf(t));
         float nrm = sqrtf(scm * scm + (1 - scm) * (1 - scm));
         for (size_t j = 0; j < (size_t)LC * seq; j++) {
             lin[j] = latents[j] / SIG;
@@ -750,5 +753,5 @@ void dit_sample(const dmodel *m, float *latents, int H, int W,
         for (size_t j = 0; j < (size_t)LC * seq; j++) latents[j] = cosf(tn) * den[j];
     }
 
-    free(lin); free(mi); free(dout); free(np); free(den);
+    free(lin); free(mi); free(dout); free(np); free(den); free(ts);
 }

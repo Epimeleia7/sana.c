@@ -37,7 +37,8 @@ void   dit_forward(const dmodel *m, const float *x, int H, int W,
                    float scm_t, float guidance, float *out);
 
 void   dit_sample(const dmodel *m, float *latents, int H, int W,
-                  const float *enc, const int *mask, int enc_seq, int steps);
+                  const float *enc, const int *mask, int enc_seq, int steps,
+                  float scm_fixed, float guidance);
 
 void   dit_set_dump(void (*fn)(const char *, const float *, int, int, void *), void *ctx);
 

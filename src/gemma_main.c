@@ -34,7 +34,14 @@ static int read_ints(const char *path, int *out, int cap)
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
     int n = 0, v;
-    while (n < cap && fscanf(f, "%d", &v) == 1) out[n++] = v;
+    while (fscanf(f, "%d", &v) == 1) {
+        if (n == cap) {
+            fprintf(stderr, "%s has more than %d entries\n", path, cap);
+            fclose(f);
+            return -1;
+        }
+        out[n++] = v;
+    }
     fclose(f);
     return n;
 }
@@ -64,6 +71,7 @@ int main(int argc, char **argv)
     int seq = read_ints(ids_path, ids, 4096);
     int seq2 = read_ints(mask_path, mask, 4096);
     if (seq <= 0) { fprintf(stderr, "cannot read ids\n"); return 1; }
+    if (seq2 <= 0) { fprintf(stderr, "cannot read mask\n"); return 1; }
     if (seq2 != seq) { fprintf(stderr, "ids(%d) and mask(%d) lengths differ\n", seq, seq2); return 1; }
 
     double t0 = now_ms();
